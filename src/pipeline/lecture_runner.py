@@ -28,7 +28,7 @@ log greps):
      ``submit``.
   F  ``bucketer.assemble`` builds the prompt; ``Summarizer.summarize``
      calls the LLM round-robin until one succeeds.
-  G  persist ``update_summary``, ``mark_processed``, ``clear_error``.
+  G  save a complete transcript and summary together.
   H  ``audio_downloader.release`` kills ffmpeg + deletes scratch file.
 
 The runner never owns the WebVPN session check; the orchestrator
@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Optional
 
 from src.ai import bucketer
 from src.pipeline.ppt_pipeline import PPTPipeline
-from src.ai.transcriber import IncompleteAudioError, NoAudioStreamError
+from src.ai.transcriber import IncompleteAudioError, NoAudioStreamError, usable_transcript
 from src.runtime import config
 
 if TYPE_CHECKING:
@@ -146,23 +146,16 @@ class LectureRunner:
             self._ppt.prefetch_and_ocr(self._client, next_course, next_sub)
 
         # ── Phase F — bucketed-prompt LLM summary ──────────────────────
-        if not transcript.strip():
-            self._reporter.info("    Empty transcript, skipping summary.")
-            self._release_audio(sub_id)
-            self._db.mark_processed(sub_id)
-            self._db.clear_error(sub_id)
-            return None
-
+        # Cache a first transcript across model failures. During a correction
+        # keep the old transcript and summary together until both are ready.
+        if not (existing and existing.get("summary")):
+            self._db.update_transcript(sub_id, transcript)
         summary = self._summarize(
             sub_id, course_title, transcript, transcript_segments,
         )
         if summary is None:
             self._release_audio(sub_id)
             return None
-
-        # ── Phase G — persist + clear errors ───────────────────────────
-        self._db.mark_processed(sub_id)
-        self._db.clear_error(sub_id)
 
         # ── Phase H — release audio resources (ffmpeg + file) ──────────
         self._release_audio(sub_id)
@@ -178,6 +171,7 @@ class LectureRunner:
         return bool(
             existing
             and existing.get("summary")
+            and usable_transcript(existing.get("transcript"))
         )
 
     def prefetch_first(self, course_id: str, sub_id: str) -> None:
@@ -206,7 +200,7 @@ class LectureRunner:
         prefetching from spending a download slot (and a full lecture of
         bandwidth) on audio that would just be killed in Phase H."""
         existing = self._db.get_lecture(sub_id)
-        if existing and existing.get("transcript"):
+        if existing and usable_transcript(existing.get("transcript")):
             return False
         if config.USE_OFFICIAL_TRANSCRIPT:
             try:
@@ -257,7 +251,7 @@ class LectureRunner:
         when no video URL exists.  The manual option still prefers official
         subtitles before attempting video ASR.
         """
-        if existing and existing.get("transcript"):
+        if existing and usable_transcript(existing.get("transcript")):
             self._reporter.info(
                 f"    Transcript exists "
                 f"({len(existing['transcript'])} chars), "
@@ -279,10 +273,9 @@ class LectureRunner:
         downloader.schedule(self._client, course_id, sub_id)
         try:
             handle = downloader.get(sub_id, timeout=120)
-        except TimeoutError as e:
+        except (TimeoutError, RuntimeError) as e:
             self._reporter.info(f"    [SKIP] {e}")
-            self._db.update_error(sub_id, "transcribe", str(e))
-            return None, None
+            return self._fallback_or_retry(sub_id, str(e))
         if handle is None:
             if not config.USE_OFFICIAL_TRANSCRIPT:
                 self._reporter.info(
@@ -308,12 +301,8 @@ class LectureRunner:
             transcript, segments = self._transcriber.transcribe_tail(
                 handle.path, handle.process, handle.stderr_chunks,
             )
-        except NoAudioStreamError as e:
-            self._reporter.info(f"    [SKIP] Video-only (no audio stream): {e}")
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._db.mark_processed(sub_id)
-            self._release_audio(sub_id)
-            return None, None
+        except NoAudioStreamError:
+            return self._fallback_or_retry(sub_id, "Video has no audio stream")
         except IncompleteAudioError as e:
             # Truncated download (ffmpeg may even exit 0 on a server-side
             # cut).  Don't persist the partial transcript — it would
@@ -322,9 +311,7 @@ class LectureRunner:
             self._reporter.info(
                 f"    [SKIP] Incomplete audio, will retry next run: {e}"
             )
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._release_audio(sub_id)
-            return None, None
+            return self._fallback_or_retry(sub_id, str(e), e.expected_duration)
         except Exception as e:
             self._reporter.info(
                 f"    [FAIL] Transcription error: {type(e).__name__}: {e}"
@@ -333,19 +320,35 @@ class LectureRunner:
             self._release_audio(sub_id)
             raise
 
-        self._db.update_transcript(sub_id, transcript)
+        duration = self._transcriber.duration_s
+        if not usable_transcript(transcript, duration):
+            return self._fallback_or_retry(
+                sub_id, f"Insufficient speech ({len(transcript)} chars in {duration:.0f}s)",
+                duration,
+            )
         return transcript, segments
 
+    def _fallback_or_retry(self, sub_id: str, reason: str, duration_s: float = 0):
+        self._release_audio(sub_id)
+        self._reporter.info(f"    [Audio] {reason}")
+        if not config.USE_OFFICIAL_TRANSCRIPT:
+            official = self._try_official_transcript(sub_id, duration_s)
+            if official is not None:
+                return official
+        self._db.update_error(sub_id, "transcribe", reason)
+        self._reporter.info("    [FAIL] No usable speech or complete subtitles.")
+        return None, None
+
     def _try_official_transcript(
-            self, sub_id: str) -> tuple[str, list[dict]] | None:
-        """Fetch and save a usable official transcript for either source path."""
+            self, sub_id: str, duration_s: float = 0) -> tuple[str, list[dict]] | None:
+        """Require enough speech and time coverage before using official subtitles."""
         try:
             segments = self._official_cache.pop(sub_id, None)
             if segments is None:
                 segments = self._client.get_transcript_segments(sub_id)
             # Phase B registered PPT rows, so the final screenshot gives a
             # lower bound for detecting a missing subtitle tail.
-            duration_hint = self._db.get_max_ppt_created_sec(sub_id)
+            duration_hint = max(self._db.get_max_ppt_created_sec(sub_id), duration_s)
             if not self._official_transcript_usable(
                     segments, duration_hint_s=duration_hint):
                 self._reporter.info(
@@ -353,11 +356,13 @@ class LectureRunner:
                 )
                 return None
             transcript = " ".join(s["text"] for s in segments)
+            if not usable_transcript(transcript, max(duration_hint, segments[-1]["end_ms"] / 1000)):
+                self._reporter.info("    [Official transcript] insufficient speech")
+                return None
             self._reporter.info(
                 f"    Using official transcript "
                 f"({len(transcript)} chars, {len(segments)} segments)"
             )
-            self._db.update_transcript(sub_id, transcript)
             self._release_audio(sub_id)
             return transcript, segments
         except Exception as e:
@@ -385,7 +390,7 @@ class LectureRunner:
             self._reporter.info(
                 f"    [OK] Summary by {model_used}: {len(summary)} chars"
             )
-            self._db.update_summary(sub_id, summary, model_used)
+            self._db.complete_lecture(sub_id, transcript, summary, model_used)
             return summary
         except Exception as e:
             self._reporter.info(

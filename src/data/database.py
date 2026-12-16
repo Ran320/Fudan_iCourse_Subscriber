@@ -183,12 +183,13 @@ class Database:
         except sqlite3.IntegrityError:
             return False
 
-    def get_processed_sub_ids(self, course_id: str) -> set[str]:
-        """Return sub_ids that have been fully processed."""
+    def get_skipped_sub_ids(self, course_id: str, max_errors: int = 3) -> set[str]:
+        """The daily queue must respect the retry limit even for listed videos."""
         with self._lock:
             rows = self.conn.execute(
-                "SELECT sub_id FROM lectures WHERE course_id = ? AND processed_at IS NOT NULL",
-                (course_id,),
+                """SELECT sub_id FROM lectures WHERE course_id = ?
+                   AND (processed_at IS NOT NULL OR error_count >= ?)""",
+                (course_id, max_errors),
             ).fetchall()
         return {row["sub_id"] for row in rows}
 
@@ -382,14 +383,16 @@ class Database:
             ).fetchone()
         return int(row[0]) if row and row[0] is not None else 0
 
-    def update_summary(self, sub_id: str, summary: str, model: str):
-        """Save summary and model name."""
+    def complete_lecture(self, sub_id: str, transcript: str, summary: str, model: str):
+        """Replace both parts atomically. A new summary needs its own delivery."""
         with self._lock, self.conn:
             self.conn.execute(
                 """UPDATE lectures
-                   SET summary = ?, summary_model = ?
+                   SET transcript = ?, summary = ?, summary_model = ?,
+                       processed_at = ?, emailed_at = NULL,
+                       error_count = 0, error_stage = NULL, error_msg = NULL
                    WHERE sub_id = ?""",
-                (summary, model, sub_id),
+                (transcript, summary, model, datetime.now().isoformat(), sub_id),
             )
 
     def get_lecture(self, sub_id: str) -> dict | None:

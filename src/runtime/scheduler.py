@@ -8,7 +8,7 @@ LectureRunner can focus on per-lecture business logic.
   audio_downloader  2 slots     IO bound  (ffmpeg URL → audio.raw to disk)
 
 The audio downloader is special: each "slot" hosts a running ffmpeg process
-that writes f32le mono 16 kHz audio to a per-sub_id scratch file.  Transcriber
+that writes f32le stereo 16 kHz audio to a per-sub_id scratch file.  Transcriber
 reads that file with tail-f semantics while ffmpeg is still writing — so the
 network download isn't bottlenecked by ASR speed and the ASR isn't blocked
 on download completion.  See ``AudioDownloader`` below.
@@ -26,6 +26,7 @@ from typing import Callable, Optional
 
 from src.runtime import config
 from src.api import icourse
+from src.ai.audio import PCM_OUTPUT
 
 
 # ── PrefetchCache (per-sub_id image bytes) ─────────────────────────────────
@@ -128,7 +129,7 @@ class AudioHandle:
     """Reference to an audio-extraction job."""
 
     sub_id: str
-    path: str          # disk file ffmpeg writes f32le mono 16 kHz to
+    path: str          # disk file ffmpeg writes f32le stereo 16 kHz to
     process: subprocess.Popen
     stderr_chunks: list[bytes]
 
@@ -139,12 +140,14 @@ class _PendingSpawn:
     the spawn thread detect that its entry was ``release()``-d (or replaced)
     in the meantime and abort instead of resurrecting a zombie entry."""
 
+    error: str | None = None
+
 
 class AudioDownloader:
     """Spawn-and-track concurrent ``ffmpeg`` audio extractions.
 
-    For each sub_id we spawn one ``ffmpeg -i <signed URL> -vn -ar 16000 -ac 1
-    -f f32le <path>`` process.  ``ffmpeg`` writes the decoded mono float32
+    For each sub_id we spawn one ``ffmpeg -i <signed URL> -vn -ar 16000 -ac 2
+    -f f32le <path>`` process.  ``ffmpeg`` writes the decoded stereo float32
     audio straight to disk at network speed — no Python pipe in the loop, so
     download is NOT bottlenecked by ASR consumption.  Transcriber reads that
     file with tail-f semantics, processing chunks as they arrive.
@@ -222,10 +225,7 @@ class AudioDownloader:
                     "-reconnect_streamed", "1",
                     "-reconnect_delay_max", "5",
                     "-i", vpn_url,
-                    "-vn",
-                    "-ar", "16000",
-                    "-ac", "1",
-                    "-f", "f32le",
+                    *PCM_OUTPUT,
                     path,
                 ]
                 proc = subprocess.Popen(
@@ -291,13 +291,18 @@ class AudioDownloader:
                     target=self._monitor, args=(handle,),
                     name=f"audio-monitor-{sub_id}", daemon=True,
                 ).start()
-            except Exception:
-                self._pop_if_mine(sub_id, pending)
+            except Exception as exc:
+                # Retain the failure until get()/release(). A vanished entry
+                # would be indistinguishable from an actual missing video URL.
+                with self._lock:
+                    pending.error = f"Audio prefetch failed ({type(exc).__name__})"
                 self._sem.release()
                 raise
         except Exception as e:
             if self._reporter:
-                self._reporter.audio_prefetch_failed(sub_id, e)
+                self._reporter.audio_prefetch_failed(
+                    sub_id, RuntimeError(pending.error or type(e).__name__),
+                )
 
     def _monitor(self, handle: AudioHandle):
         handle.process.wait()
@@ -318,6 +323,8 @@ class AudioDownloader:
                     return None
                 if isinstance(entry, AudioHandle):
                     return entry
+                if entry.error:
+                    raise RuntimeError(entry.error)
             if time.time() > deadline:
                 raise TimeoutError(
                     f"audio download for {sub_id} did not start within "

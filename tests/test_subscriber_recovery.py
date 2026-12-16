@@ -68,7 +68,7 @@ class RunStatusTests(unittest.TestCase):
     def setUp(self):
         self.db = MagicMock()
         self.db.sync_dates_from_sub.return_value = 0
-        self.db.get_processed_sub_ids.return_value = set()
+        self.db.get_skipped_sub_ids.return_value = set()
         self.db.get_unprocessed_lectures.return_value = []
         self.db.get_unsent_lectures.return_value = []
         self.client = MagicMock()
@@ -83,7 +83,7 @@ class RunStatusTests(unittest.TestCase):
         self.enterContext(redirect_stdout(self.output))
         self.enterContext(redirect_stderr(self.output))
         self.enterContext(patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}))
-        self.enterContext(patch.multiple(config, COURSE_IDS=["1"], SMTP_EMAIL="sender",
+        self.enterContext(patch.multiple(config, COURSE_IDS=["1"], REPAIR_COURSE_ID="", SMTP_EMAIL="sender",
                                          SMTP_PASSWORD="test", RECEIVER_EMAIL="recipient"))
         self.enterContext(patch.multiple(
             main, Database=MagicMock(return_value=self.db),

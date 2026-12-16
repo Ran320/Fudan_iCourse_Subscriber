@@ -505,7 +505,7 @@ class ICourseClient:
             for _, v in video_list.items():
                 if isinstance(v, dict):
                     preview = v.get("preview_url")
-                    if preview and preview.endswith(".mp4"):
+                    if isinstance(preview, str) and urlparse(preview).path.lower().endswith(".mp4"):
                         base_url = preview
                         break
 
@@ -516,7 +516,7 @@ class ICourseClient:
                 for k, v in playurl.items():
                     if k == "now":
                         continue
-                    if isinstance(v, str) and v.endswith(".mp4"):
+                    if isinstance(v, str) and urlparse(v).path.lower().endswith(".mp4"):
                         base_url = v
                         break
 

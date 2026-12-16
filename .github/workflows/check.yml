@@ -6,6 +6,17 @@ on:
     - cron: "37 19 * * *"
       timezone: "Asia/Shanghai"
   workflow_dispatch:
+    inputs:
+      repair_course_id:
+        description: "Optional subscribed course ID. Retry only its failed or empty lectures."
+        type: string
+        required: false
+        default: ""
+      repair_min_chars:
+        description: "Optional minimum speech characters for this course repair only. Zero uses automatic checks."
+        type: string
+        required: false
+        default: "0"
 
 # Serialize delayed schedules and manual catch-ups against the same database.
 concurrency:
@@ -173,6 +184,8 @@ jobs:
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
           COURSE_IDS: ${{ secrets.COURSE_IDS }}
+          REPAIR_COURSE_ID: ${{ inputs.repair_course_id }}
+          REPAIR_MIN_CHARS: ${{ inputs.repair_min_chars }}
           CRAWL_TERM: ${{ secrets.CRAWL_TERM }}
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}

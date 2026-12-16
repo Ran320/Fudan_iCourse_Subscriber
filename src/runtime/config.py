@@ -180,6 +180,11 @@ COURSE_IDS = [
     for c in os.environ.get("COURSE_IDS", "").split(",")
     if c.strip()
 ]
+REPAIR_COURSE_ID = os.environ.get("REPAIR_COURSE_ID", "").strip()
+REPAIR_MIN_CHARS = (
+    int(os.environ.get("REPAIR_MIN_CHARS", "").strip() or "0")
+    if REPAIR_COURSE_ID else 0
+)
 
 # 学期级课程目录爬取（已弃用 — main.py 现在自动发现所有学期）。
 # 保留此变量仅用于兼容老部署环境，新部署无需设置。

@@ -85,31 +85,49 @@ def merge(local_path: str, remote_path: str):
 
             # 3) Lectures: merge existing rows (progress forward only)
             #    - Progress fields: COALESCE(local, remote) — prefer non-null
-            #    - Error fields: clear if processed, otherwise keep the most info
+            #    - A failed correction keeps its error and the last saved pair.
             conn.execute("""
                 UPDATE main.lectures SET
                     transcript    = COALESCE(l.transcript,    main.lectures.transcript),
                     summary       = COALESCE(l.summary,       main.lectures.summary),
                     summary_model = COALESCE(l.summary_model, main.lectures.summary_model),
                     processed_at  = COALESCE(l.processed_at,  main.lectures.processed_at),
-                    emailed_at    = COALESCE(l.emailed_at,    main.lectures.emailed_at),
+                    -- A corrected summary has its own delivery status. An SMTP
+                    -- failure must not inherit the original's emailed_at.
+                    emailed_at = CASE
+                        WHEN l.processed_at IS NOT NULL
+                         AND l.processed_at IS NOT main.lectures.processed_at
+                         AND l.summary IS NOT NULL
+                         AND (l.summary IS NOT main.lectures.summary
+                              OR l.transcript IS NOT main.lectures.transcript)
+                        THEN l.emailed_at
+                        ELSE COALESCE(l.emailed_at, main.lectures.emailed_at)
+                    END,
                     error_msg = CASE
+                        WHEN l.error_stage IS NOT NULL AND l.processed_at IS NOT NULL
+                        THEN l.error_msg
                         WHEN COALESCE(l.processed_at, main.lectures.processed_at) IS NOT NULL
                         THEN NULL
                         ELSE COALESCE(l.error_msg, main.lectures.error_msg)
                     END,
                     error_count = CASE
+                        WHEN l.error_stage IS NOT NULL AND l.processed_at IS NOT NULL
+                        THEN l.error_count
                         WHEN COALESCE(l.processed_at, main.lectures.processed_at) IS NOT NULL
                         THEN 0
                         ELSE MAX(COALESCE(l.error_count, 0), COALESCE(main.lectures.error_count, 0))
                     END,
                     error_stage = CASE
+                        WHEN l.error_stage IS NOT NULL AND l.processed_at IS NOT NULL
+                        THEN l.error_stage
                         WHEN COALESCE(l.processed_at, main.lectures.processed_at) IS NOT NULL
                         THEN NULL
                         ELSE COALESCE(l.error_stage, main.lectures.error_stage)
                     END
                 FROM local.lectures l
                 WHERE main.lectures.sub_id = l.sub_id
+                  AND (main.lectures.processed_at IS NULL
+                       OR l.processed_at >= main.lectures.processed_at)
             """)
 
             # 4) PPT pages: insert local-only rows.  Existing rows are left

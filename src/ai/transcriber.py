@@ -25,17 +25,33 @@ import threading
 import time
 from typing import Callable, Optional
 
-import numpy as np
 import sherpa_onnx
 
 from src.runtime import config
+from src.ai.audio import FRAME_BYTES, PCM_OUTPUT, SAMPLE_RATE, speech_mono
 
 
-SAMPLE_RATE= 16000
 WINDOW_SIZE = 512  # VAD window in samples (~32 ms at 16 kHz)
-BYTES_PER_SAMPLE = 4  # float32
-BYTES_PER_SECOND = SAMPLE_RATE * BYTES_PER_SAMPLE
+BYTES_PER_SECOND = SAMPLE_RATE * FRAME_BYTES
 SILENCE_GAP_THRESHOLD_SEC = 30 * 60  # 30 min of no speech → suspected cutoff
+
+
+def usable_transcript(text: str | None, duration_s: float = 0) -> bool:
+    """Reject empty ASR and silence warnings masquerading as lecture text.
+
+    Short real clips are allowed. A long recording with under five meaningful
+    characters per minute, or a historical silence notice plus just a few
+    fragments, needs recovery. Never count the generated notices as speech.
+    """
+    if not text or not text.strip():
+        return False
+    speech = re.sub(r"\[注意：[^\]]*未检测到语音[^\]]*\]", "", text)
+    count = sum(c.isalnum() for c in speech)
+    if not count or count < config.REPAIR_MIN_CHARS:
+        return False
+    if "未检测到语音" in text and count < 300:
+        return False
+    return duration_s < SILENCE_GAP_THRESHOLD_SEC or count >= duration_s / 12
 
 
 # ── Shared resource meter state (network delta tracking) ──────────────────
@@ -206,6 +222,10 @@ class Transcriber:
         self._last_segments: list[dict] = []
         self._media_duration: Optional[float] = None
 
+    @property
+    def duration_s(self) -> float:
+        return self._last_duration
+
     # ── Model lifecycle ─────────────────────────────────────────────────
 
     def _init(self):
@@ -358,7 +378,7 @@ class Transcriber:
         wait_on_empty_sec: float = 0.0,
         label: str = "stream",
     ) -> tuple[str, list[dict]]:
-        """Pull PCM f32le mono 16 kHz bytes through a callable, feed VAD/ASR,
+        """Pull PCM f32le stereo 16 kHz bytes through a callable, feed VAD/ASR,
         return ``(transcript, segments)``.
 
         Args:
@@ -385,6 +405,8 @@ class Transcriber:
         last_report = t0
         last_segment_at = 0.0
         silence_marked = False
+        partial = b""
+        protected_samples = 0
 
         while True:
             now = time.time()
@@ -402,7 +424,15 @@ class Transcriber:
                 continue
 
             total_bytes += len(raw)
-            samples = np.frombuffer(raw, dtype=np.float32)
+            # A tail read can stop in the middle of a stereo sample.
+            raw = partial + raw
+            end = len(raw) - len(raw) % FRAME_BYTES
+            partial = raw[end:]
+            if not end:
+                continue
+            samples, protected = speech_mono(raw[:end])
+            if protected:
+                protected_samples += len(samples)
             total_read += len(samples)
             audio_pos = total_read / SAMPLE_RATE
 
@@ -485,26 +515,21 @@ class Transcriber:
             )
 
         rc = return_code_fn()
+        if protected_samples:
+            print(f"[Transcriber] Preserved single-channel audio for "
+                  f"{protected_samples / SAMPLE_RATE:.1f}s of {duration:.1f}s", flush=True)
+        if partial:
+            raise RuntimeError("Truncated PCM frame")
         # -9/-15: SIGKILL/SIGTERM — the downloader's release() terminates
         # ffmpeg once we're done reading; neither is an ffmpeg failure.
         if rc not in (0, -9, -15, None):
-            stderr_text = stderr_output.decode(errors="replace")
-            if "does not contain any stream" in stderr_text:
-                raise NoAudioStreamError(
-                    f"ffmpeg found no audio stream (video-only file).\n"
-                    f"stderr (last 500 chars):\n{stderr_text[-500:]}"
-                )
-            raise RuntimeError(
-                f"ffmpeg exited with code {rc}.\n"
-                f"stderr (last 500 chars):\n{stderr_text[-500:]}"
-            )
+            # ffmpeg diagnostics can include signed URLs and request headers.
+            if b"does not contain any stream" in stderr_output:
+                raise NoAudioStreamError("ffmpeg found no audio stream")
+            raise RuntimeError(f"ffmpeg exited with code {rc}")
 
         if total_bytes == 0:
-            stderr_text = stderr_output.decode(errors="replace")[-500:]
-            raise RuntimeError(
-                f"ffmpeg produced no audio output (0 bytes received).\n"
-                f"stderr (last 500 chars):\n{stderr_text}"
-            )
+            raise RuntimeError("ffmpeg produced no audio output (0 bytes received)")
 
         speed_kbps = (total_bytes / 1024) / elapsed if elapsed > 0 else 0
         transcript = " ".join(s["text"] for s in segments)
@@ -575,7 +600,7 @@ class Transcriber:
         """Read PCM samples from a disk file that ffmpeg is *concurrently* writing.
 
         Args:
-            audio_path: Path of the f32le mono 16 kHz file ffmpeg writes to.
+            audio_path: Path of the f32le stereo 16 kHz file ffmpeg writes to.
             ffmpeg_proc: The Popen handle for the ffmpeg process so we can
                 know when "no more data ever".  Owned by the caller (Scheduler).
             stderr_chunks: List that the caller's stderr-drain thread appends to.
@@ -595,10 +620,11 @@ class Transcriber:
         t_wait = time.time()
         while not os.path.exists(audio_path):
             if ffmpeg_proc.poll() is not None:
-                stderr_text = b"".join(stderr_chunks).decode(errors="replace")[-500:]
+                if b"does not contain any stream" in b"".join(stderr_chunks):
+                    raise NoAudioStreamError("ffmpeg found no audio stream")
                 raise RuntimeError(
                     f"ffmpeg exited (rc={ffmpeg_proc.returncode}) before "
-                    f"writing audio file {audio_path}.\nstderr:\n{stderr_text}"
+                    "writing audio"
                 )
             if time.time() - t_wait > 60:
                 raise TimeoutError(
@@ -654,9 +680,7 @@ class Transcriber:
             "-reconnect_streamed", "1",
             "-reconnect_delay_max", "5",
             "-i", url,
-            "-vn",
-            "-ar", str(SAMPLE_RATE), "-ac", "1",
-            "-f", "f32le", "-",
+            *PCM_OUTPUT, "-",
         ]
         return self._transcribe_with_inline_ffmpeg(cmd, timeout=timeout)
 
@@ -664,8 +688,7 @@ class Transcriber:
         """Transcribe a local mp4 file via ffmpeg-to-pipe."""
         cmd = [
             "ffmpeg", "-i", video_path,
-            "-ar", str(SAMPLE_RATE), "-ac", "1",
-            "-f", "f32le", "-",
+            *PCM_OUTPUT, "-",
         ]
         return self._transcribe_with_inline_ffmpeg(cmd)
 

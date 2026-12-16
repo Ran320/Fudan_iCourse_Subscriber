@@ -24,7 +24,7 @@ from src.pipeline.lecture_runner import LectureRunner
 from src.runtime.reporter import Reporter
 from src.runtime.scheduler import Scheduler
 from src.ai.summarizer import Summarizer
-from src.ai.transcriber import Transcriber
+from src.ai.transcriber import Transcriber, usable_transcript
 from src.api.webvpn import SecondFactorError, WebVPNSession
 
 
@@ -76,7 +76,8 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
     process this run.  Done up-front so the prefetch loop can see across
     course boundaries when picking the "next" lecture."""
     out: list[tuple[str, str, dict]] = []
-    for course_id in config.COURSE_IDS:
+    repair = config.REPAIR_COURSE_ID
+    for course_id in ([repair] if repair else config.COURSE_IDS):
         try:
             _check_session(client)
             detail = client.get_course_detail(course_id)
@@ -115,20 +116,22 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
                     reporter.course_dedup_skip(title, lec["sub_id"])
             lectures = deduped
 
-            known_processed = db.get_processed_sub_ids(course_id)
-            new_lectures = [
-                lec for lec in lectures
-                if lec.get("has_playback")
-                and str(lec["sub_id"]) not in known_processed
-            ]
-            unprocessed = db.get_unprocessed_lectures(course_id)
-            new_ids = {str(lec["sub_id"]) for lec in new_lectures}
-            retry_only = [
-                {"sub_id": u["sub_id"], "sub_title": u["sub_title"],
-                 "date": u["date"]}
-                for u in unprocessed if u["sub_id"] not in new_ids
-            ]
-            new_lectures.extend(retry_only)
+            skipped = set() if repair else db.get_skipped_sub_ids(course_id)
+            new_lectures = []
+            for lec in lectures:
+                sid = str(lec["sub_id"])
+                if not lec.get("has_playback") or sid in skipped:
+                    continue
+                if repair:
+                    # Only previously attempted lectures of this subscription.
+                    # Re-running a repair must not resend a successful correction.
+                    row = db.get_lecture(sid)
+                    if not row or row["course_id"] != course_id:
+                        continue
+                    if row.get("summary") and usable_transcript(row.get("transcript")):
+                        continue
+                    lec = dict(lec, is_update=bool(row.get("emailed_at")))
+                new_lectures.append(lec)
             reporter.course_new_count(len(new_lectures))
             if not new_lectures:
                 continue
@@ -187,12 +190,13 @@ def _drive_lectures(client: ICourseClient, db: Database,
                     "sub_title": lecture.get("sub_title", sub_id),
                     "date": lecture.get("date", ""),
                     "summary": summary,
+                    "is_update": lecture.get("is_update", False),
                 })
             else:
-                # An interrupted transcription returns None without raising.
-                # Already emailed lectures and recordings without video are normal skips.
+                # A listed playback that cannot be fetched is also retryable.
+                # An older, incomplete summary can still have a processed_at.
                 row = db.get_lecture(sub_id) or {}
-                if not row.get("processed_at") and row.get("error_stage") == "transcribe":
+                if row.get("error_stage") in ("transcribe", "no_video"):
                     reporter.lecture_error(sub_id)
         except Exception:
             reporter.lecture_error(sub_id)
@@ -209,6 +213,9 @@ def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
                 email_items: list) -> None:
     """Append any previously-processed-but-unsent lectures, then send."""
     unsent = db.get_unsent_lectures()
+    if config.REPAIR_COURSE_ID:
+        unsent = [r for r in unsent if r["course_id"] == config.REPAIR_COURSE_ID
+                  and usable_transcript(r.get("transcript"))]
     if unsent:
         seen_sub_ids = {item["sub_id"] for item in email_items}
         for row in unsent:
@@ -306,6 +313,10 @@ def run():
     """Single execution of the full pipeline."""
     reporter = Reporter()
     reporter.run_header()
+    if config.REPAIR_COURSE_ID and config.REPAIR_COURSE_ID not in config.COURSE_IDS:
+        raise ValueError("Repair requires an existing subscribed course ID")
+    if config.REPAIR_MIN_CHARS < 0:
+        raise ValueError("The minimum speech length cannot be negative")
 
     if not config.COURSE_IDS and not config.CRAWL_TERM:
         reporter.info(
@@ -315,7 +326,7 @@ def run():
         # Fall through — crawl-only mode is valid.
 
     db = Database()
-    corrected = db.sync_dates_from_sub()
+    corrected = 0 if config.REPAIR_COURSE_ID else db.sync_dates_from_sub()
     if corrected:
         print(f"  [Date] Synced {corrected} lecture date(s) from sub_title", flush=True)
     transcriber = Transcriber()
@@ -329,7 +340,8 @@ def run():
     email_items: list = []
 
     # Discover new semesters every run; only fetch catalogs not yet stored.
-    _crawl_semester_catalog(client, db, reporter)
+    if not config.REPAIR_COURSE_ID:
+        _crawl_semester_catalog(client, db, reporter)
 
     if not config.COURSE_IDS:
         # Crawl-only mode: nothing to process, just persist + exit.
