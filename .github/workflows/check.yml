@@ -2,10 +2,15 @@ name: iCourse Check
 
 on:
   schedule:
-    # Every day at 19:37 (UTC + 8)
-    # 设计这个奇怪的时间是为了避免整点时的github队列峰值，避免排队过久。
-    - cron: "37 11 * * *"
+    # One daily check at 19:37 Beijing time.
+    - cron: "37 19 * * *"
+      timezone: "Asia/Shanghai"
   workflow_dispatch:
+
+# Serialize delayed schedules and manual catch-ups against the same database.
+concurrency:
+  group: icourse-check
+  cancel-in-progress: false
 
 permissions:
   contents: write

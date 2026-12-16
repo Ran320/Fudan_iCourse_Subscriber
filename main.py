@@ -188,6 +188,12 @@ def _drive_lectures(client: ICourseClient, db: Database,
                     "date": lecture.get("date", ""),
                     "summary": summary,
                 })
+            else:
+                # An interrupted transcription returns None without raising.
+                # Already emailed lectures and recordings without video are normal skips.
+                row = db.get_lecture(sub_id) or {}
+                if not row.get("processed_at") and row.get("error_stage") == "transcribe":
+                    reporter.lecture_error(sub_id)
         except Exception:
             reporter.lecture_error(sub_id)
             traceback.print_exc()
@@ -216,7 +222,12 @@ def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
                 })
         reporter.email_recovered_unsent(len(unsent))
 
-    if not (emailer and email_items):
+    if not email_items:
+        return
+    if not emailer:
+        if config.SMTP_EMAIL or config.SMTP_PASSWORD or config.RECEIVER_EMAIL:
+            reporter.info("[Email] Incomplete SMTP configuration.")
+            reporter.email_failed()
         return
     try:
         reporter.email_summary(len(email_items))
@@ -225,7 +236,7 @@ def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
         else:
             reporter.email_failed()
     except Exception:
-        reporter.info("[Email] Failed to send:")
+        reporter.email_failed()
         traceback.print_exc()
 
 
@@ -340,6 +351,10 @@ def run():
 
     _send_email(emailer, db, reporter, email_items)
     reporter.run_footer()
+    # Deliver successful summaries first. The workflow still persists the
+    # database on failure so unfinished work can be retried on the next run.
+    if reporter.failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

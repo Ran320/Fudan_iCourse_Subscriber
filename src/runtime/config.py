@@ -33,8 +33,9 @@ MODEL_PROVIDERS: list[dict] = [
         "default_base_url": "https://api-inference.modelscope.cn/v1/",
         "models": [
             "deepseek-ai/DeepSeek-V4-Pro-0813",
-            "deepseek-ai/DeepSeek-V4.1-Flash"
-            
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "Qwen/Qwen3.5-397B-A17B",
+            "Qwen/Qwen3.5-27B",
         ],
     },
     {

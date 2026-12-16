@@ -89,9 +89,9 @@ class Summarizer:
         }
 
     def _call_llm(self, client: OpenAI, model: str,
-                  title: str, content: str) -> str:
-        t0 = time.time()
-        response = client.chat.completions.create(
+                  title: str, content: str, *, stream: bool) -> str:
+        t0 = time.monotonic()
+        request = dict(
             model=model,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -102,19 +102,48 @@ class Summarizer:
                     "content": f"以下是课程《{title}》的录音文本，根据长度，你应该输出的字符数大约为{len(content) // 7}字，请开始总结：\n\n{content}",
                 },
             ],
-            # temperature=0.3,
             timeout=180,
         )
-        if not response.choices:
-            raise ValueError("API returned empty choices — likely content filter or quota exceeded")
-        result = response.choices[0].message.content
-        elapsed = time.time() - t0
+        if stream:
+            # Long lectures can take longer than the read timeout to complete.
+            # Apply it to idle gaps, and fail over instead of replaying the
+            # entire prompt several times on the same stalled model.
+            parts = []
+            finish = usage = None
+            api = client.with_options(max_retries=0)
+            with api.chat.completions.create(**request, stream=True) as chunks:
+                for chunk in chunks:
+                    if time.monotonic() - t0 > 720:
+                        raise TimeoutError("Summary exceeded 12 minutes")
+                    usage = getattr(chunk, "usage", None) or usage
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    if choice.delta and choice.delta.content:
+                        parts.append(choice.delta.content)
+                    if choice.finish_reason:
+                        finish = choice.finish_reason
+            # A broken connection may end the iterator without raising.
+            if finish != "stop":
+                raise ValueError(f"Incomplete summary stream (finish={finish})")
+            result = "".join(parts)
+        else:
+            response = client.chat.completions.create(**request)
+            if not response.choices:
+                raise ValueError("API returned empty choices")
+            choice = response.choices[0]
+            if choice.finish_reason not in (None, "stop"):
+                raise ValueError(f"Incomplete summary (finish={choice.finish_reason})")
+            result = choice.message.content
+            usage = getattr(response, "usage", None)
+        if not result or not result.strip():
+            raise ValueError("API returned an empty summary")
+        elapsed = time.monotonic() - t0
         # Token usage helps explain run cost — every provider's billing is
         # token-based, and rate-limit decisions key off prompt size much
         # more than character count.  Some providers (OpenAI-compatible)
         # leave usage None on streaming or error paths, so fall back to a
         # plain "no usage" line so the summary still prints.
-        usage = getattr(response, "usage", None)
         if usage is not None:
             print(
                 f"[Summarizer] Done ({model}): "
@@ -147,7 +176,10 @@ class Summarizer:
             for model in provider["models"]:
                 model_id = f"{provider['name']}/{model}"
                 try:
-                    result = self._call_llm(client, model, title, content)
+                    result = self._call_llm(
+                        client, model, title, content,
+                        stream=provider["name"] == "modelscope",
+                    )
                     return (result, model_id)
                 except Exception as e:
                     print(f"[Summarizer] {model_id} failed: "

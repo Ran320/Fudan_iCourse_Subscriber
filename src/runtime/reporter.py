@@ -14,8 +14,10 @@ workers (image downloads, OCR, audio downloader) interleave cleanly.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+from collections import Counter
 
 
 # ── Resource state for _resource_meter (kept across calls) ────────────────
@@ -67,6 +69,7 @@ class Reporter:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self.failures: Counter[str] = Counter()
         # sub_id -> (last_done_emitted_at_count, t0, last_print_t)
         self._image_progress_state: dict[str, dict] = {}
         self._ocr_progress_state: dict[str, dict] = {}
@@ -83,6 +86,13 @@ class Reporter:
     def run_footer(self):
         with self._lock:
             print(f"\n{'=' * 60}")
+            if self.failures:
+                # Keep the public Actions annotation free of course and account data.
+                counts = ", ".join(f"{k}={v}" for k, v in self.failures.items())
+                prefix = "::error title=iCourse Check::" if os.getenv("GITHUB_ACTIONS") else ""
+                print(f"{prefix}Run finished with failures: {counts}. "
+                      "See the Run step for details.", flush=True)
+                return
             print("Run complete.", flush=True)
 
     # ── Course-level ─────────────────────────────────────────────────────
@@ -109,6 +119,7 @@ class Reporter:
 
     def course_enumeration_error(self, course_id: str):
         with self._lock:
+            self.failures["course lookup"] += 1
             print(f"  ERROR enumerating course {course_id}:", flush=True)
 
     # ── Lecture-level ────────────────────────────────────────────────────
@@ -139,6 +150,7 @@ class Reporter:
 
     def lecture_error(self, sub_id: str):
         with self._lock:
+            self.failures["lecture processing"] += 1
             print(f"    ERROR processing {sub_id}:", flush=True)
 
     # ── PPT pipeline ─────────────────────────────────────────────────────
@@ -301,6 +313,7 @@ class Reporter:
 
     def email_failed(self):
         with self._lock:
+            self.failures["email"] += 1
             print("[Email] Send failed, lectures will be retried next run.",
                   flush=True)
 
